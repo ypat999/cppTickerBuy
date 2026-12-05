@@ -110,7 +110,7 @@ def extract_id_from_url(url):
     return query_params.get('event', [None])[0]
 
 
-def on_submit_all(ticket_id, ticket_info, people_indices):
+def on_submit_all(ticket_id, ticket_info, people_indices, allow_empty_people=False):
     try:
         # if ticket_number != len(people_indices):
         #     return gr.update(
@@ -123,8 +123,8 @@ def on_submit_all(ticket_id, ticket_info, people_indices):
             return [gr.update(value="你所填不是网址，或者网址是错的", visible=True),
                     gr.update(value={}),
                     gr.update()]
-        if len(people_indices) == 0:
-            return [gr.update(value="至少选一个实名人", visible=True),
+        if len(people_indices) == 0 and not allow_empty_people:
+            return [gr.update(value="至少选一个实名人；App 渠道购买无需实名的票种时，可勾选“允许空购票人”", visible=True),
                     gr.update(value={}),
                     gr.update()]
         detail = f'{project_name}-{ticket_str_list[ticket_info]}'
@@ -175,6 +175,11 @@ def setting_tab():
                     info="必填，请仔细核对起售时间，千万别选错其他时间点的票",
                 )
 
+            allow_empty_people_ui = gr.Checkbox(
+                label="允许空购票人（App 渠道 / 无需实名展会）",
+                value=False,
+                info="勾选后可不选实名人生成配置，App 下单会传空 purchaserIds；网页渠道仍按原人数逻辑下单",
+            )
             config_btn = gr.Button("生成配置")
             config_file_ui = gr.File(visible=False)
             config_output_ui = gr.JSON(
@@ -186,7 +191,8 @@ def setting_tab():
                 inputs=[
                     ticket_id_ui,
                     ticket_info_ui,
-                    people_ui
+                    people_ui,
+                    allow_empty_people_ui
                 ],
                 outputs=[info_ui, config_output_ui, config_file_ui]
             )

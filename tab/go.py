@@ -21,6 +21,7 @@ from requests import HTTPError, RequestException
 from config import global_cookieManager, main_request, configDB, time_service
 from util import PushPlusUtil
 from util import ServerChanUtil
+from util.AppTicket import create_ali_order
 from util.error import ERRNO_DICT, withTimeString
 
 
@@ -117,6 +118,23 @@ def go_tab():
                 precision=0,
                 info="每轮同时发出的抢票请求数。1 表示单请求（与原版一致）；调大可提高命中率，但会显著增加服务端压力与风控风险，建议从 1 开始",
             )
+            channel_ui = gr.Radio(
+                label="购票渠道",
+                choices=["网页（微信支付）", "App（支付宝）"],
+                value="网页（微信支付）",
+                info="App 渠道使用 App 端签名与支付宝下单接口；无需实名的展会无需选择实名人，直接设置购票数量即可",
+                type="index",
+                interactive=True,
+            )
+            app_count_ui = gr.Number(
+                label="App 购票数量",
+                value=1,
+                minimum=1,
+                maximum=10,
+                precision=0,
+                visible=False,
+                info="仅 App 渠道使用；未选择实名人时按此数量下单",
+            )
             mode_ui = gr.Radio(
                 label="抢票模式",
                 choices=["无限", "有限"],
@@ -136,11 +154,12 @@ def go_tab():
     validate_con = threading.Condition()
 
     def start_go(tickets_info_str, time_start, interval, mode,
-                 total_attempts, audio_path, concurrency):
+                 total_attempts, audio_path, concurrency, channel, app_count):
         nonlocal isRunning
         isRunning = True
         left_time = total_attempts
         concurrency = int(concurrency or 1)
+        is_app_channel = channel == 1
         yield [
             gr.update(value=withTimeString("详细信息见控制台"), visible=True),
             gr.update(visible=True),
@@ -201,23 +220,38 @@ def go_tab():
 
                 # 数据准备
                 tickets_info = json.loads(tickets_info_str)
-                people_cur = tickets_info["people_cur"]
+                people_cur = tickets_info.get("people_cur") or []
                 ticket_id = tickets_info["tickets"]
                 _request = main_request
+                purchaser_ids = ",".join(str(p["id"]) for p in people_cur)
+                if not is_app_channel and not people_cur:
+                    raise ValueError("网页渠道需要选择实名人；空购票人仅适用于 App 渠道")
+                # App 渠道允许不选实名人；网页渠道保持原有的按人数下单逻辑。
+                order_count = len(people_cur) if people_cur else int(app_count or 1)
+                app_cookies = global_cookieManager.get_cookies() if is_app_channel else None
                 # 订单准备
-                logger.info(f"1）发起抢票请求")
+                logger.info(f"1）发起抢票请求，渠道={'App/支付宝' if is_app_channel else '网页/微信'}")
 
                 # 单次请求，每次生成独立签名
                 def single_request():
                     if not isRunning:
                         raise ValueError("抢票结束")
+                    if is_app_channel:
+                        # 直接复用当前网页登录 Cookie 中的 token，无需单独抓取 App 登录态。
+                        return create_ali_order(
+                            ticket_type_id=ticket_id,
+                            count=order_count,
+                            purchaser_ids=purchaser_ids,
+                            cookies=app_cookies,
+                            timeout=_request.timeout,
+                        )
                     timestamp = int(time.time())
                     n = string.ascii_letters + string.digits
                     nonce = ''.join(secrets.choice(n) for i in range(32))
                     sign = hashlib.md5(f"2x052A0A1u222{timestamp}{nonce}{ticket_id}2sFRs".encode('utf-8')).hexdigest()
                     url = (f"https://www.allcpp.cn/allcpp/ticket/buyTicketWeixin.do?ticketTypeId={ticket_id}"
                            f"&count={len(people_cur)}&nonce={nonce}&timeStamp={timestamp}&sign={sign}&payType=0&"
-                           f"purchaserIds={','.join([str(p['id']) for p in people_cur])}")
+                           f"purchaserIds={purchaser_ids}")
                     # 并发模式下每个线程独立请求，避免共享 Session 的线程竞争
                     if concurrency <= 1:
                         return _request.post(url=url).json()
@@ -254,16 +288,34 @@ def go_tab():
                     gr.update()]
                 if errno:
                     round_success = True
-                    logger.info(f"2）扫码支付")
-                    qr_gen = qrcode.QRCode()
-                    qr_gen.add_data(request_result['result']['code'])
-                    qr_gen.make(fit=True)
-                    qr_gen_image = qr_gen.make_image()
-                    yield [
-                        gr.update(value=withTimeString("生成付款二维码"), visible=True),
-                        gr.update(visible=False),
-                        gr.update(value=qr_gen_image.get_image(), visible=True)
-                    ]
+                    if is_app_channel:
+                        # App 支付宝下单返回 orderInfo，而不是微信 code；
+                        # 不在网页端生成无效二维码，提示订单号并到 App/支付宝完成付款。
+                        out_trade_no = request_result.get("outTradeNo")
+                        if not out_trade_no:
+                            out_trade_no = (request_result.get("result") or {}).get("outTradeNo")
+                        logger.info(f"2）App 渠道下单成功，订单号: {out_trade_no}，请前往 CPP App 订单页付款")
+                        yield [
+                            gr.update(
+                                value=withTimeString(
+                                    f"App 渠道下单成功！订单号：{out_trade_no}\n"
+                                    "请在订单支付时限内前往 CPP App“我的订单”使用支付宝付款。"),
+                                visible=True,
+                            ),
+                            gr.update(visible=False),
+                            gr.update(visible=False),
+                        ]
+                    else:
+                        logger.info(f"2）扫码支付")
+                        qr_gen = qrcode.QRCode()
+                        qr_gen.add_data(request_result['result']['code'])
+                        qr_gen.make(fit=True)
+                        qr_gen_image = qr_gen.make_image()
+                        yield [
+                            gr.update(value=withTimeString("生成付款二维码"), visible=True),
+                            gr.update(visible=False),
+                            gr.update(value=qr_gen_image.get_image(), visible=True)
+                        ]
                     pushplusToken = configDB.get("pushplusToken")
                     if pushplusToken is not None and pushplusToken != "":
                         PushPlusUtil.send_message(pushplusToken, "抢票成功", "付款吧")
@@ -340,6 +392,11 @@ def go_tab():
         inputs=[mode_ui],
         outputs=total_attempts_ui,
     )
+    channel_ui.change(
+        fn=lambda x: gr.update(visible=x == 1),
+        inputs=[channel_ui],
+        outputs=app_count_ui,
+    )
     with gr.Row():
         go_btn = gr.Button("开始抢票")
         stop_btn = gr.Button("停止", visible=False)
@@ -354,7 +411,8 @@ def go_tab():
             max_lines=10,
 
         )
-        qr_image = gr.Image(label="使用微信扫码支付", visible=False, elem_classes="pay_qrcode")
+        qr_image = gr.Image(label="支付二维码（网页渠道为微信扫码；App 渠道请前往 App 付款）",
+                            visible=False, elem_classes="pay_qrcode")
 
     time_tmp = gr.Textbox(visible=False)
 
@@ -372,7 +430,8 @@ def go_tab():
     go_btn.click(
         fn=start_go,
         inputs=[ticket_ui, time_tmp, interval_ui, mode_ui,
-                total_attempts_ui, audio_path_ui, concurrency_ui],
+                total_attempts_ui, audio_path_ui, concurrency_ui,
+                channel_ui, app_count_ui],
         outputs=[go_ui, stop_btn, qr_image],
     )
     stop_btn.click(

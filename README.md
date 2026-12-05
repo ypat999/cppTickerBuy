@@ -36,6 +36,14 @@ Running on local URL:  http://127.0.0.1:xxx
 
 - `--share` 选择是否创建sharelink，需传入布尔值 `True/False` ，默认为 `False`
 
+### 购票渠道
+
+- **网页（微信支付）**：原有下单方式，需要选择实名人，成功后展示微信支付二维码。
+- **App（支付宝）**：使用 App 端签名调用支付宝下单接口，复用当前登录 Cookie 中的 `token`，无需额外抓取 App 登录态。成功后会返回订单号，请在支付时限内前往 CPP App 的“我的订单”付款。
+  - 无需实名的展会：在“配置”页勾选“允许空购票人”，生成 `people_cur` 为空的配置，再在“抢票”页设置 App 购票数量。
+  - 需要实名的展会：照常选择购票人，App 渠道会将其 ID 以逗号连接后传入。
+  - `timeStamp` 使用 13 位毫秒时间戳且有效期较短，请确保系统时间准确；签名实现见 `util/AppTicket.py`。
+
 说明书暂时没时间写，用以前的项目代替一下
 [点我前往更加详细的使用说明书](https://github.com/mikumifa/biliTickerBuy/wiki/%E6%8A%A2%E7%A5%A8%E8%AF%B4%E6%98%8E)
 
