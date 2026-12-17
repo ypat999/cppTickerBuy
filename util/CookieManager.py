@@ -8,13 +8,7 @@ class CookieManager:
     def __init__(self, config_file_path):
         self.db = KVDatabase(config_file_path)
 
-    @logger.catch
-    def _login_and_save_cookies(
-            self, login_url="https://cp.allcpp.cn/#/login/main"
-    ):
-        print("开始填写登录信息")
-        phone = input("输入手机号：")
-        password = input("输入密码：")
+    def _login_request(self, phone, password):
         login_url = "https://user.allcpp.cn/api/login/normal"
         headers = {
             'accept': 'application/json, text/plain, */*',
@@ -31,51 +25,41 @@ class CookieManager:
             'sec-fetch-site': 'same-site',
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0'
         }
-        while True:
-            payload = f"account={phone}&password={password}&phoneAccountBindToken=undefined&thirdAccountBindToken=undefined"
-            response = requests.request("POST", login_url, headers=headers, data=payload)
-            res_json = response.json()
-            logger.info(f"登录响应体： {res_json}")
-            if "token" in res_json:
-                cookies_dict = response.cookies.get_dict()
-                logger.info(f"cookies: {cookies_dict}")
-                self.db.insert("cookie", cookies_dict)
-                self.db.insert("password", password)
-                self.db.insert("phone", phone)
-
-                return response.cookies
-            else:
-                phone = input("输入手机号：")
-                password = input("输入密码：")
-
-    def refreshToken(self):
-        login_url = "https://user.allcpp.cn/api/login/normal"
-        headers = {
-            'accept': 'application/json, text/plain, */*',
-            'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6,zh-TW;q=0.5,ja;q=0.4',
-            'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-            'origin': 'https://cp.allcpp.cn',
-            'priority': 'u=1, i',
-            'referer': 'https://cp.allcpp.cn/',
-            'sec-ch-ua': '"Not)A;Brand";v="99", "Microsoft Edge";v="127", "Chromium";v="127"',
-            'sec-ch-ua-mobile': '?0',
-            'sec-ch-ua-platform': '"Windows"',
-            'sec-fetch-dest': 'empty',
-            'sec-fetch-mode': 'cors',
-            'sec-fetch-site': 'same-site',
-            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0'
-        }
-        phone = self.db.get("phone")
-        password = self.db.get("password")
         payload = f"account={phone}&password={password}&phoneAccountBindToken=undefined&thirdAccountBindToken=undefined"
         response = requests.request("POST", login_url, headers=headers, data=payload)
-        res_json = response.json()
+        return response.json(), response.cookies
+
+    @logger.catch
+    def _login_and_save_cookies(self):
+        """使用已保存的账号密码登录并保存 cookie，禁止控制台交互输入。"""
+        phone = self.db.get("phone")
+        password = self.db.get("password")
+        if not phone or not password:
+            raise ValueError("未保存账号密码，请在网页“登录管理”页填写账号密码后再登录")
+        res_json, response_cookies = self._login_request(phone, password)
+        logger.info(f"登录响应体： {res_json}")
+        if "token" not in res_json:
+            message = res_json.get("message") if isinstance(res_json, dict) else res_json
+            raise ValueError(f"登录失败: {message}")
+        cookies_dict = response_cookies.get_dict()
+        logger.info(f"cookies: {cookies_dict}")
+        self.db.insert("cookie", cookies_dict)
+        return response_cookies
+
+    def refreshToken(self):
+        phone = self.db.get("phone")
+        password = self.db.get("password")
+        if not phone or not password:
+            logger.warning("未保存账号密码，无法自动刷新登录")
+            return None
+        res_json, response_cookies = self._login_request(phone, password)
         logger.info(f"刷新登录响应体： {res_json}")
         if "token" in res_json:
-            cookies_dict = response.cookies.get_dict()
+            cookies_dict = response_cookies.get_dict()
             logger.info(f"cookies: {cookies_dict}")
             self.db.insert("cookie", cookies_dict)
             return cookies_dict
+        return None
 
     def get_cookies(self, force=False):
         if force:

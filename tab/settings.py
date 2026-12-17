@@ -112,11 +112,11 @@ def extract_id_from_url(url):
 
 def on_submit_all(ticket_id, ticket_info, people_indices, allow_empty_people=False):
     try:
-        # if ticket_number != len(people_indices):
-        #     return gr.update(
-        #         value="生成配置文件失败，保证选票数目和购买人数目一致", visible=True
-        #     )
-        ticket_cur = ticket_value[ticket_info]
+        if not ticket_info:
+            return [gr.update(value="至少选择一个票种", visible=True),
+                    gr.update(value={}),
+                    gr.update()]
+        ticket_cur = [ticket_value[item] for item in ticket_info]
         people_cur = [buyer_value[item] for item in people_indices]
         ticket_id = extract_id_from_url(ticket_id)
         if ticket_id is None:
@@ -127,13 +127,13 @@ def on_submit_all(ticket_id, ticket_info, people_indices, allow_empty_people=Fal
             return [gr.update(value="至少选一个实名人；App 渠道购买无需实名的票种时，可勾选“允许空购票人”", visible=True),
                     gr.update(value={}),
                     gr.update()]
-        detail = f'{project_name}-{ticket_str_list[ticket_info]}'
+        detail = f'{project_name}-' + " | ".join(ticket_str_list[item] for item in ticket_info)
         config_dir = {
             'detail': detail,
             'tickets': ticket_cur,
             'people_cur': people_cur
         }
-        filename = os.path.join(TEMP_PATH, filename_filter(detail) + ".json")
+        filename = os.path.join(TEMP_PATH, filename_filter(detail)[:80] + ".json")
         with open(filename, 'w', encoding='utf-8') as f:
             json.dump(config_dir, f, ensure_ascii=False, indent=4)
         return [gr.update(), gr.update(value=config_dir, visible=True), gr.update(value=filename, visible=True)]
@@ -168,11 +168,11 @@ def setting_tab():
                     type="index",
                     info="必填，选几个就代表买几个人的票，在 https://cp.allcpp.cn/ticket/prePurchaser 中添加",
                 )
-                ticket_info_ui = gr.Dropdown(
-                    label="选票",
+                ticket_info_ui = gr.CheckboxGroup(
+                    label="选票（可多选）",
                     interactive=True,
                     type="index",
-                    info="必填，请仔细核对起售时间，千万别选错其他时间点的票",
+                    info="必填，可同时勾选多个票种，抢票时会对每个票种各下单；请仔细核对起售时间，千万别选错其他时间点的票",
                 )
 
             allow_empty_people_ui = gr.Checkbox(

@@ -158,6 +158,8 @@ def go_tab():
         nonlocal isRunning
         isRunning = True
         left_time = total_attempts
+        succeeded = []  # 已抢到的票种 ID（str）
+        last_login_refresh = 0.0  # 上次自动重新登录的时间戳（防抖）
         concurrency = int(concurrency or 1)
         is_app_channel = channel == 1
         yield [
@@ -173,6 +175,7 @@ def go_tab():
                     logger.info("0) 等待开始时间")
                     timeoffset = time_service.get_timeoffset()
                     logger.info("时间偏差已被设置为: " + str(timeoffset) + 's')
+                    login_refreshed = False
                     while isRunning:
                         try:
                             time_difference = (
@@ -186,6 +189,22 @@ def go_tab():
                             )
                         if time_difference > 0:
                             if time_difference > 5:
+                                # 开抢前 30 秒用保存的账号密码自动刷新登录，换取新 token
+                                if not login_refreshed and time_difference <= 30:
+                                    login_refreshed = True
+                                    if global_cookieManager.have_cookies():
+                                        logger.info("开抢前 30 秒，自动刷新登录...")
+                                        try:
+                                            new_cookies = global_cookieManager.refreshToken()
+                                            if new_cookies:
+                                                main_request.refresh_cookies()
+                                                logger.info("登录刷新成功，token 已更新")
+                                            else:
+                                                logger.warning("登录刷新失败（无 token 返回），继续使用现有登录态")
+                                        except Exception as e:
+                                            logger.warning(f"登录刷新异常: {e}，继续使用现有登录态")
+                                    else:
+                                        logger.warning("未保存账号密码，跳过开抢前自动刷新登录")
                                 yield [
                                     gr.update(value="等待中，剩余等待时间: " + (str(int(
                                         time_difference)) + '秒') if time_difference > 6 else '即将开抢',
@@ -221,7 +240,12 @@ def go_tab():
                 # 数据准备
                 tickets_info = json.loads(tickets_info_str)
                 people_cur = tickets_info.get("people_cur") or []
-                ticket_id = tickets_info["tickets"]
+                ticket_ids = tickets_info["tickets"]
+                if not isinstance(ticket_ids, (list, tuple)):
+                    ticket_ids = [ticket_ids]
+                ticket_ids = [str(t) for t in ticket_ids]
+                if not ticket_ids:
+                    raise ValueError("配置中未包含任何票种")
                 _request = main_request
                 purchaser_ids = ",".join(str(p["id"]) for p in people_cur)
                 if not is_app_channel and not people_cur:
@@ -229,11 +253,10 @@ def go_tab():
                 # App 渠道允许不选实名人；网页渠道保持原有的按人数下单逻辑。
                 order_count = len(people_cur) if people_cur else int(app_count or 1)
                 app_cookies = global_cookieManager.get_cookies() if is_app_channel else None
-                # 订单准备
-                logger.info(f"1）发起抢票请求，渠道={'App/支付宝' if is_app_channel else '网页/微信'}")
+                # 订单准备（每轮实际请求哪些票种在下方循环里按剩余票种打印）
 
                 # 单次请求，每次生成独立签名
-                def single_request():
+                def single_request(ticket_id):
                     if not isRunning:
                         raise ValueError("抢票结束")
                     if is_app_channel:
@@ -259,12 +282,12 @@ def go_tab():
                     hdrs["cookie"] = _request.get_cookies_str()
                     return requests.post(url=url, headers=hdrs, timeout=_request.timeout).json()
 
-                # 一轮抢票：并发发出 concurrency 个请求，任一成功即返回成功结果
-                def attempt_round():
+                # 单票种一轮抢票：并发发出 concurrency 个请求，任一成功即返回成功结果
+                def attempt_ticket(ticket_id):
                     if concurrency <= 1:
-                        return single_request()
+                        return single_request(ticket_id)
                     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                        futures = [executor.submit(single_request) for _ in range(concurrency)]
+                        futures = [executor.submit(single_request, ticket_id) for _ in range(concurrency)]
                         ret = None
                         for future in as_completed(futures):
                             ret = future.result()
@@ -272,33 +295,85 @@ def go_tab():
                                 return ret
                         return ret
 
-                request_result = attempt_round()
-                errno = bool(request_result.get("isSuccess")) if request_result else False
+                # 一轮：对每个未抢到的票种各发起一轮请求（已成功的票种跳过，不再发请求）
+                def try_refresh_login(reason):
+                    """检测到登录态失效时自动重新登录，60 秒内最多触发一次。"""
+                    nonlocal last_login_refresh
+                    if time.time() - last_login_refresh < 60:
+                        return
+                    last_login_refresh = time.time()
+                    logger.info(f"检测到登录态失效（{reason}），自动重新登录...")
+                    try:
+                        new_cookies = global_cookieManager.refreshToken()
+                        if new_cookies:
+                            main_request.refresh_cookies()
+                            logger.info("自动重新登录成功，登录态已更新")
+                        else:
+                            logger.warning("自动重新登录失败（无 token 返回），请检查保存的账号密码")
+                    except Exception as e:
+                        logger.warning(f"自动重新登录异常: {e}")
+
+                remaining = [t for t in ticket_ids if t not in succeeded]
+                if not remaining:
+                    break
+                logger.info(f"1）发起抢票请求，剩余票种={','.join(remaining)}（已成功: {','.join(succeeded) if succeeded else '无'}），渠道={'App/支付宝' if is_app_channel else '网页/微信'}")
+                new_successes = []
+                failure_details = []
                 left_time_str = "无限" if mode == 0 else left_time
-                logger.info(
-                    f'状态码: {errno}({ERRNO_DICT.get(errno, "未知错误码")}), 请求体: {request_result} 剩余次数: {left_time_str}'
-                )
+                for tid in remaining:
+                    try:
+                        request_result = attempt_ticket(tid)
+                    except Exception as tid_error:
+                        status = getattr(getattr(tid_error, "response", None), "status_code", None)
+                        if status in (401, 403):
+                            try_refresh_login(f"HTTP {status}")
+                        logger.warning(f"票种 {tid} 本轮请求异常: {tid_error}")
+                        failure_details.append(f"票种{tid}: 请求异常 {type(tid_error).__name__}")
+                        continue
+                    errno = bool(request_result.get("isSuccess")) if request_result else False
+                    logger.info(
+                        f'票种 {tid} 状态码: {errno}({ERRNO_DICT.get(errno, "未知错误码")}), 请求体: {request_result} 剩余次数: {left_time_str}'
+                    )
+                    if errno:
+                        succeeded.append(tid)
+                        new_successes.append((tid, request_result))
+                    else:
+                        msg = ""
+                        if isinstance(request_result, dict):
+                            msg = str(request_result.get("message") or request_result.get("msg") or "")
+                        if msg and any(k in msg for k in ("未登录", "请登录", "登录失效", "token失效", "token 失效")):
+                            try_refresh_login(f"响应提示: {msg}")
+                        failure_details.append(f"票种{tid}: 状态码 {errno} ({ERRNO_DICT.get(errno, '未知错误码')})")
+                round_success = len(new_successes) > 0
+                status_text = ""
+                if succeeded:
+                    status_text += f"已成功票种: {','.join(succeeded)}\n"
+                if failure_details:
+                    status_text += "\n".join(failure_details)
                 yield [
                     gr.update(
                         value=withTimeString(
-                            f"正在抢票，具体情况查看终端控制台。\n剩余次数: {left_time_str}\n当前状态码: {errno} ({ERRNO_DICT.get(errno, '未知错误码')})"),
+                            f"正在抢票，具体情况查看终端控制台。\n剩余次数: {left_time_str}\n{status_text}"),
                         visible=True,
                     ),
                     gr.update(visible=True),
                     gr.update()]
-                if errno:
-                    round_success = True
+                first_success = round_success and len(succeeded) == len(new_successes)
+                if round_success:
                     if is_app_channel:
                         # App 支付宝下单返回 orderInfo，而不是微信 code；
                         # 不在网页端生成无效二维码，提示订单号并到 App/支付宝完成付款。
-                        out_trade_no = request_result.get("outTradeNo")
-                        if not out_trade_no:
-                            out_trade_no = (request_result.get("result") or {}).get("outTradeNo")
-                        logger.info(f"2）App 渠道下单成功，订单号: {out_trade_no}，请前往 CPP App 订单页付款")
+                        order_lines = []
+                        for tid, result in new_successes:
+                            out_trade_no = result.get("outTradeNo")
+                            if not out_trade_no:
+                                out_trade_no = (result.get("result") or {}).get("outTradeNo")
+                            order_lines.append(f"票种 {tid} → 订单号 {out_trade_no}")
+                            logger.info(f"2）App 渠道下单成功，票种 {tid}，订单号: {out_trade_no}")
                         yield [
                             gr.update(
                                 value=withTimeString(
-                                    f"App 渠道下单成功！订单号：{out_trade_no}\n"
+                                    "App 渠道下单成功！\n" + "\n".join(order_lines) + "\n"
                                     "请在订单支付时限内前往 CPP App“我的订单”使用支付宝付款。"),
                                 visible=True,
                             ),
@@ -308,39 +383,40 @@ def go_tab():
                     else:
                         logger.info(f"2）扫码支付")
                         qr_gen = qrcode.QRCode()
-                        qr_gen.add_data(request_result['result']['code'])
+                        qr_gen.add_data(new_successes[0][1]['result']['code'])
                         qr_gen.make(fit=True)
                         qr_gen_image = qr_gen.make_image()
                         yield [
-                            gr.update(value=withTimeString("生成付款二维码"), visible=True),
+                            gr.update(value=withTimeString("生成付款二维码（仅展示第一个成功票种）"), visible=True),
                             gr.update(visible=False),
                             gr.update(value=qr_gen_image.get_image(), visible=True)
                         ]
-                    pushplusToken = configDB.get("pushplusToken")
-                    if pushplusToken is not None and pushplusToken != "":
-                        PushPlusUtil.send_message(pushplusToken, "抢票成功", "付款吧")
-                    serverchanKey = configDB.get("serverchanKey")
-                    if serverchanKey is not None and serverchanKey != "":
-                        ServerChanUtil.send_message(serverchanKey, "抢票成功", "付款吧")
+                    if first_success:
+                        pushplusToken = configDB.get("pushplusToken")
+                        if pushplusToken is not None and pushplusToken != "":
+                            PushPlusUtil.send_message(pushplusToken, "抢票成功", "付款吧")
+                        serverchanKey = configDB.get("serverchanKey")
+                        if serverchanKey is not None and serverchanKey != "":
+                            ServerChanUtil.send_message(serverchanKey, "抢票成功", "付款吧")
 
+                    # 全部票种都已抢到才算结束
+                    if set(ticket_ids) <= set(succeeded):
+                        if audio_path is not None and audio_path != "":
+                            def play_sound_in_loop(file_path):
+                                while True:
+                                    try:
+                                        playsound(file_path)
+                                    except Exception as e:
+                                        logger.info(f"播放音乐失败: {e}")
+                                    time.sleep(1)
 
-                    if audio_path is not None and audio_path != "":
-                        def play_sound_in_loop(file_path):
-                            while True:
-                                try:
-                                    playsound(file_path)
-                                except Exception as e:
-                                    logger.info(f"播放音乐失败: {e}")
-                                time.sleep(1)
-
-                        yield [
-                            gr.update(value="开始放歌, 暂未实现关闭音乐功能，想关闭音乐请重启程序", visible=True),
-                            gr.update(visible=False),
-                            gr.update()
-                        ]
-                        play_sound_in_loop(os.path.normpath(audio_path))
-
-                    break
+                            yield [
+                                gr.update(value="开始放歌, 暂未实现关闭音乐功能，想关闭音乐请重启程序", visible=True),
+                                gr.update(visible=False),
+                                gr.update()
+                            ]
+                            play_sound_in_loop(os.path.normpath(audio_path))
+                        break
                 if mode == 1:
                     left_time -= 1
                     if left_time <= 0:
